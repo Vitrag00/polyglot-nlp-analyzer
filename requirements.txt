@@ -1,0 +1,7 @@
+torch
+transformers
+sentencepiece
+langdetect
+deep-translator
+streamlit
+streamlit-chat
