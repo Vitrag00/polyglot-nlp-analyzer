@@ -1,16 +1,28 @@
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import os
+from typing import Dict, List, Optional, Tuple
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import random
 import re
+from langdetect import detect, LangDetectException
+from deep_translator import GoogleTranslator
 
 
 class AnalyzeRequest(BaseModel):
     text: str
 
+
+SUPPORTED_LANGUAGES: Dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "ar": "Arabic",
+    "fr": "French",
+    "es": "Spanish",
+    "de": "German",
+}
 
 LANG_PATTERNS: List[Tuple[str, str, re.Pattern[str]]] = [
     ("hi", "Hindi", re.compile(r"[\u0900-\u097F]")),
@@ -94,10 +106,38 @@ RESPONSE_LOCALES = {
 
 
 def detect_language(text: str) -> Tuple[str, str]:
+    try:
+        detected = detect(text)
+        if detected in SUPPORTED_LANGUAGES:
+            return detected, SUPPORTED_LANGUAGES[detected]
+    except LangDetectException:
+        pass
+
     for code, name, pattern in LANG_PATTERNS:
         if pattern.search(text):
             return code, name
     return "en", "English"
+
+
+def translate_to_english(text: str, src_lang: str) -> str:
+    if src_lang == "en":
+        return text
+    try:
+        translated = GoogleTranslator(source=src_lang, target="en").translate(text)
+        return translated if translated else text
+    except Exception:
+        return text
+
+
+def localize_response(text: str, target_lang: str) -> str:
+    if target_lang == "en":
+        return text
+    try:
+        translated = GoogleTranslator(source="en", target=target_lang).translate(text)
+        return translated if translated else text
+    except Exception:
+        # Keep a clear fallback even if translation service fails.
+        return RESPONSE_LOCALES.get(target_lang, lambda en: en)(text)
 
 
 def score_sentiment(text: str) -> Tuple[str, float]:
@@ -171,6 +211,114 @@ def generate_response(sentiment_raw: str, intent: str) -> str:
     return "Thanks for sharing. Tell me a little more so I can respond better."
 
 
+def detect_sarcasm(text: str) -> Tuple[bool, float, Optional[str]]:
+    lower = text.lower()
+
+    phrase_hits = [
+        r"\byeah right\b",
+        r"\bas if\b",
+        r"\bsure\b",
+        r"\bobviously\b",
+        r"\bjust great\b",
+        r"\bthanks a lot\b",
+        r"\bwhat a surprise\b",
+        r"\blove that for me\b",
+    ]
+    multilingual_phrase_hits = [
+        # Hindi / Hinglish
+        r"\bhaan haan\b",
+        r"\bachha ji\b",
+        r"\bwah\b",
+        r"\bkya baat hai\b",
+        # French
+        r"\boui bien sur\b",
+        r"\bquelle surprise\b",
+        r"\bc'est genial\b",
+        # Spanish
+        r"\bsi claro\b",
+        r"\bque sorpresa\b",
+        r"\bgenial\b",
+        # German
+        r"\bja klar\b",
+        r"\bwie uberraschend\b",
+        r"\btoll\b",
+        # Arabic (with/without diacritics variations kept simple)
+        r"يا سلام",
+        r"طبع[اأ]?",
+        r"يا لها من مفاج[اأ]ة",
+    ]
+    negative_context = r"\b(bad|terrible|awful|worst|hate|sucks|broken|problem|issue)\b"
+    positive_context = r"\b(great|amazing|wonderful|perfect|awesome|love)\b"
+    multilingual_negative_context = (
+        r"\b(malo|terrible|horrible|pire|schlecht|kaputt|problema|probleme|"
+        r"bura|bekar|kharab)\b|"
+        r"(سيء|مشكلة|عطل)"
+    )
+    multilingual_positive_context = (
+        r"\b(genial|excelente|perfecto|magnifique|super|toll|wunderbar|"
+        r"acha|badhiya)\b|"
+        r"(رائع|ممتاز)"
+    )
+
+    score = 0.0
+    reason: Optional[str] = None
+    explicit_phrase = False
+    has_negative = bool(re.search(negative_context, lower) or re.search(multilingual_negative_context, lower))
+    has_positive = bool(re.search(positive_context, lower) or re.search(multilingual_positive_context, lower))
+    has_exaggerated_punct = bool(re.search(r"(?:!{2,}|\?{2,}|\.{3,})", text))
+    has_contradiction = has_positive and has_negative
+
+    if any(re.search(pattern, lower) for pattern in phrase_hits):
+        score += 55
+        reason = "explicit sarcasm phrase"
+        explicit_phrase = True
+    if any(re.search(pattern, lower) for pattern in multilingual_phrase_hits):
+        score += 50
+        reason = reason or "multilingual sarcasm phrase"
+        explicit_phrase = True
+    if re.search(r'"[^"]+"', text) and (re.search(positive_context, lower) or re.search(multilingual_positive_context, lower)):
+        score += 18
+        reason = reason or "quoted positive wording"
+    if has_exaggerated_punct:
+        score += 12
+        reason = reason or "exaggerated punctuation"
+    if re.search(positive_context, lower) and re.search(negative_context, lower):
+        score += 30
+        reason = reason or "positive-negative contradiction"
+    if re.search(multilingual_positive_context, lower) and re.search(multilingual_negative_context, lower):
+        score += 30
+        reason = reason or "multilingual positive-negative contradiction"
+    if re.search(r"\b(wow|nice|great)\b", lower) and re.search(negative_context, lower):
+        score += 12
+        reason = reason or "mock positive lead-in"
+    if re.search(r"\b(of course|sure)\b", lower) and (
+        re.search(negative_context, lower) or re.search(multilingual_negative_context, lower)
+    ):
+        score += 18
+        reason = reason or "dismissive certainty with negative context"
+
+    # Conservative guardrails to reduce false positives on genuinely positive text.
+    if not explicit_phrase and not has_contradiction and has_positive and not has_negative:
+        score -= 26
+        reason = None
+    if not explicit_phrase and has_exaggerated_punct and not has_negative:
+        score -= 12
+        reason = None
+
+    score = min(99.0, max(score, 4.0))
+    threshold = get_sarcasm_threshold()
+    return score >= threshold, round(score, 1), reason
+
+
+def get_sarcasm_threshold() -> float:
+    raw = os.getenv("SARCASM_THRESHOLD", "45")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 45.0
+    return min(95.0, max(5.0, value))
+
+
 app = FastAPI(title="Communication Analyzer API", version="1.0.0")
 
 app.add_middleware(
@@ -191,18 +339,19 @@ def health() -> Dict[str, str]:
 def analyze(payload: AnalyzeRequest) -> Dict[str, object]:
     text = payload.text.strip()
     code, language = detect_language(text)
-    english_text = text if code == "en" else f"[translated from {code}] {text}"
-    sentiment_raw, sentiment_score = score_sentiment(text)
+    english_text = translate_to_english(text, code)
+
+    sentiment_raw, sentiment_score = score_sentiment(english_text)
     emotions = pick_emotions(sentiment_raw)
-    intent = pick_intent(text)
-    sarcastic = bool(re.search(r"yeah right|sure\.\.\.|as if|obviously", text, re.IGNORECASE))
-    sarcasm_score = 78 if sarcastic else round(8 + random.random() * 12, 1)
+    intent = pick_intent(english_text)
+    sarcastic, sarcasm_score, sarcasm_reason = detect_sarcasm(english_text)
+    sarcasm_threshold = get_sarcasm_threshold()
 
     label_emoji = "✅" if sentiment_raw == "positive" else "⚠️" if sentiment_raw == "negative" else "➖"
     label_name = sentiment_raw.capitalize()
 
     response_english = generate_response(sentiment_raw, str(intent["intent"]))
-    response_final = response_english if code == "en" else RESPONSE_LOCALES.get(code, lambda x: x)(response_english)
+    response_final = localize_response(response_english, code)
 
     return {
         "original_text": text,
@@ -219,6 +368,8 @@ def analyze(payload: AnalyzeRequest) -> Dict[str, object]:
         "sarcasm": {
             "sarcastic": sarcastic,
             "score": sarcasm_score,
+            "threshold": sarcasm_threshold,
+            "reason": sarcasm_reason,
         },
         "response_english": response_english,
         "response_final": response_final,
